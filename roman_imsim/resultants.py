@@ -1,11 +1,12 @@
+import math
+
 import galsim
 import galsim.config
 import romanisim.models as models
+import yaml
+from galsim.config import InputLoader, RegisterInputType, RegisterValueType
 
 from .ramp import validate_read_pattern
-import yaml
-import math
-from galsim.config import InputLoader, RegisterInputType, RegisterValueType
 
 
 class ResultantDataLoader(object):
@@ -18,7 +19,9 @@ class ResultantDataLoader(object):
         "ma_table_number": int,
     }
 
-    def __init__(self, file_name=None, strategy_name=None, read_pattern=None, ma_table_number=None, logger=None):
+    def __init__(
+        self, file_name=None, strategy_name=None, read_pattern=None, ma_table_number=None, logger=None
+    ):
         self.logger = galsim.config.LoggerWrapper(logger)
         self.file_name = file_name
         self.strategy_name = strategy_name
@@ -26,23 +29,23 @@ class ResultantDataLoader(object):
 
         choices = sum([file_name is not None, read_pattern is not None, ma_table_number is not None])
         if choices != 1:
-            raise ValueError('Specify exactly one of file_name, read_pattern, or ma_table_number')
+            raise ValueError("Specify exactly one of file_name, read_pattern, or ma_table_number")
         if file_name is not None:
             if strategy_name is None:
-                raise ValueError('strategy_name is required with file_name')
+                raise ValueError("strategy_name is required with file_name")
             self.read_resultants()
         else:
             if strategy_name is not None:
-                raise ValueError('strategy_name is only valid with file_name')
+                raise ValueError("strategy_name is only valid with file_name")
             if ma_table_number is not None:
                 try:
                     read_pattern = models.parameters.read_pattern[ma_table_number]
                 except KeyError as e:
-                    raise ValueError(f'Unknown MA table {ma_table_number}') from e
-                self.data['ma_table_number'] = ma_table_number
-            self.data['strategy'] = validate_read_pattern(read_pattern)
-        self.data['frame_time'] = models.parameters.read_time
-        self.data['exptime'] = models.parameters.read_time * self.data['strategy'][-1][-1]
+                    raise ValueError(f"Unknown MA table {ma_table_number}") from e
+                self.data["ma_table_number"] = ma_table_number
+            self.data["strategy"] = validate_read_pattern(read_pattern)
+        self.data["frame_time"] = models.parameters.read_time
+        self.data["exptime"] = models.parameters.read_time * self.data["strategy"][-1][-1]
 
     def read_resultants(self):
         """Load the YAML file and get the requested strategy."""
@@ -73,7 +76,6 @@ class ResultantDataLoader(object):
         if not math.isfinite(exptime) or not exptime > 0:
             raise ValueError("Exposure time must be positive")
         return exptime / strategy[-1][-1]
-
 
     def get(self, field, default=None):
         if field not in self.data and default is None:

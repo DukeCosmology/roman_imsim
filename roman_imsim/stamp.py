@@ -1,7 +1,7 @@
 import galsim
 import galsim.config
-import romanisim.models as models
 import numpy as np
+import romanisim.models as models
 from galsim.config import RegisterStampType, StampBuilder
 
 
@@ -172,16 +172,7 @@ class Roman_stamp(RomanStampBase):
         base["mag"] = -2.5 * np.log10(gal.flux) + bandpass.zeropoint
         # print('stamp setup2',process.memory_info().rss)
 
-        # Compute or retrieve the realized flux.
-        self.rng = galsim.config.GetRNG(config, base, logger, "Roman_stamp")
-        self.realized_flux = galsim.PoissonDeviate(self.rng, mean=self.flux)()
-        base["realized_flux"] = self.realized_flux
-
-        # Check if the realized flux is 0.
-        if self.realized_flux == 0:
-            # If so, we'll skip everything after this.
-            # The mechanism within GalSim to do this is to raise a special SkipThisObject class.
-            raise galsim.config.SkipThisObject("realized flux=0")
+        self._sample_flux(config, base, logger)
 
         # Otherwise figure out the stamp size
         if self.flux < 10:
@@ -229,6 +220,17 @@ class Roman_stamp(RomanStampBase):
             world_pos = None
 
         return image_size, image_size, image_pos, world_pos
+
+    def _sample_flux(self, config, base, logger):
+        self.rng = galsim.config.GetRNG(config, base, logger, "Roman_stamp")
+        self.realized_flux = galsim.PoissonDeviate(self.rng, mean=self.flux)()
+        base["realized_flux"] = self.realized_flux
+
+        # Check if the realized flux is 0.
+        if self.realized_flux == 0:
+            # If so, we'll skip everything after this.
+            # The mechanism within GalSim to do this is to raise a special SkipThisObject class.
+            raise galsim.config.SkipThisObject("realized flux=0")
 
     def draw(self, prof, image, method, offset, config, base, logger):
         """Draw the profile on the postage stamp image.
@@ -354,154 +356,66 @@ class Roman_stamp(RomanStampBase):
         fft_image.addNoise(galsim.PoissonNoise(rng=self.rng))
 
 
-class Roman_stamp_CMOS(RomanStampBase):
+class Roman_stamp_CMOS(Roman_stamp):
     """Shoot one interval into an image stamp, preserving GalSim's image contract.
 
     The CMOS image builder supplies the interval duration and retains object RNG
     streams across reads.  Expected catalog fluxes refer to the full exposure.
     """
 
-    def setup(self, config, base, xsize, ysize, ignore, logger):
-        """
-        Do the initialization and setup for building a postage stamp.
-
-        In the base class, we check for and parse the appropriate size and position values in
-        config (aka base['stamp'] or base['image'].
-
-        Values given in base['stamp'] take precedence if these are given in both places (which
-        would be confusing, so probably shouldn't do that, but there might be a use case where it
-        would make sense).
-
-        Parameters:
-            config:     The configuration dict for the stamp field.
-            base:       The base configuration dict.
-            xsize:      The xsize of the image to build (if known).
-            ysize:      The ysize of the image to build (if known).
-            ignore:     A list of parameters that are allowed to be in config that we can
-                        ignore here. i.e. it won't be an error if these parameters are present.
-            logger:     A logger object to log progress.
-
-        Returns:
-            xsize, ysize, image_pos, world_pos
-        """
-        self.exptime = galsim.config.ParseValue(base['image'], 'exptime', base, float)[0]
-        self.dt = base['_cmos_dt']
-
-        # Handle the "use_fft_bright" parameter as it can be provided in either image or stamp config
-        if "use_fft_bright" in base["image"] and "use_fft_bright" not in config:
-            config["use_fft_bright"] = base["image"]["use_fft_bright"]
-
-        gal = galsim.config.BuildGSObject(base, "gal", logger=logger)[0]
-        if gal is None:
-            raise galsim.config.SkipThisObject("gal is None (invalid parameters)")
-        base["object_type"] = getattr(gal, "object_type", "")
-        bandpass = base["bandpass"]
-        if not hasattr(gal, "flux"):
-            # In this case, the object flux has not been precomputed
-            # or cached by the skyCatalogs code.
-            gal.flux = gal.calculateFlux(bandpass)
-        self.flux = gal.flux
-        # Cap flux for configured object types to avoid gross artifacts when
-        # trying to draw the Roman PSF in finite time and memory.
-        # stamp.flux_cap may be a scalar or a dict of object_type -> cap.
-        flux_cap = config.get("flux_cap", np.inf)
-        if isinstance(flux_cap, dict):
-            flux_cap = flux_cap.get(base.get("object_type", ""), np.inf)
-        flux_cap = float(flux_cap)
-        if self.flux > flux_cap:
-            if (
-                hasattr(gal, "original")
-                and hasattr(gal.original, "original")
-                and isinstance(gal.original.original, galsim.DeltaFunction)
-            ) or (isinstance(gal, galsim.DeltaFunction)):
-                gal = gal.withFlux(flux_cap, bandpass)
-                self.flux = flux_cap
-                gal.flux = flux_cap
-        base["flux"] = gal.flux
-        base["mag"] = -2.5 * np.log10(gal.flux) + bandpass.zeropoint
-        # print('stamp setup2',process.memory_info().rss)
-
-        # Compute or retrieve the realized flux.
-        streams = base.setdefault('_cmos_object_rngs', {})
-        key = base['obj_num']
+    def _sample_flux(self, config, base, logger):
+        self.exptime = galsim.config.ParseValue(base["image"], "exptime", base, float)[0]
+        self.dt = base["_cmos_dt"]
+        streams = base["_cmos_object_rngs"]
+        key = base["obj_num"]
         if key not in streams:
             streams[key] = galsim.config.GetRNG(config, base, logger, "Roman_stamp").duplicate()
         self.rng = streams[key]
         self.realized_flux = galsim.PoissonDeviate(self.rng, mean=self.flux * self.dt / self.exptime)()
+        # Zero counts are valid for this frame. A later frame can still have photons.
         base["realized_flux"] = self.realized_flux
-
-        # Keep zero-count objects in the scene: later intervals can contain photons.
-
-        # Otherwise figure out the stamp size
-        if self.flux < 10:
-            # For really faint things, don't try too hard.  Just use 32x32.
-            image_size = 32
-            self.pupil_bin = "achromatic"
-
-        else:
-            gal_achrom = gal.evaluateAtWavelength(bandpass.effective_wavelength)
-            if hasattr(gal_achrom, "original") and isinstance(gal_achrom.original, galsim.DeltaFunction):
-                # For bright stars, set the following stamp size limits
-                if self.flux < 1e6:
-                    image_size = 500
-                    self.pupil_bin = 8
-                elif self.flux < 6e6:
-                    image_size = 1000
-                    self.pupil_bin = 4
-                else:
-                    image_size = 1600
-                    self.pupil_bin = 2
-            else:
-                self.pupil_bin = 8
-                # # Get storead achromatic PSF
-                # psf = galsim.config.BuildGSObject(base, 'psf', logger=logger)[0]['achromatic']
-                # obj = galsim.Convolve(gal_achrom, psf).withFlux(self.flux)
-                obj = gal_achrom.withGSParams(galsim.GSParams(stepk_minimum_hlr=20))
-                image_size = obj.getGoodImageSize(models.parameters.pixel_scale)
-                image_size = max(image_size, config.get("min_size", 0))
-
-        # print('stamp setup3',process.memory_info().rss)
-        base["pupil_bin"] = self.pupil_bin
-        logger.info("Object flux is %d", self.flux)
-        logger.info("Object %d will use stamp size = %s", base.get("obj_num", 0), image_size)
-
-        # Determine where this object is going to go:
-        # This is the same as what the base StampBuilder does:
-        if "image_pos" in config:
-            image_pos = galsim.config.ParseValue(config, "image_pos", base, galsim.PositionD)[0]
-        else:
-            image_pos = None
-
-        if "world_pos" in config:
-            world_pos = galsim.config.ParseWorldPos(config, "world_pos", base, logger)
-        else:
-            world_pos = None
-
-        return image_size, image_size, image_pos, world_pos
-
 
     def getDrawMethod(self, config, base, logger):
         method = super().getDrawMethod(config, base, logger)
-        if method != 'phot':
-            raise galsim.GalSimConfigError('CMOS ramp sampling requires draw_method: phot and use_fft_bright: false')
+        if method != "phot":
+            raise galsim.GalSimConfigError(
+                "CMOS ramp sampling requires draw_method: phot and use_fft_bright: false"
+            )
         return method
 
     def draw(self, prof, image, method, offset, config, base, logger):
+        image.wcs = base["wcs"]
         if prof is None or self.realized_flux == 0:
             image.setZero()
             return image
-        self.fix_seds(prof, base['bandpass'])
-        ops = galsim.config.BuildPhotonOps(config, 'photon_ops', base, logger) if 'photon_ops' in config else []
-        prof = prof.withFlux(self.realized_flux, base['bandpass'])
-        max_n = galsim.config.ParseValue(config, 'maxN', base, int)[0] if 'maxN' in config else 1000000
+        gal = prof
+        psfs = []
+        if isinstance(prof, galsim.ChromaticConvolution):
+            (gal,) = [obj for obj in prof.obj_list if obj.spectral]
+            psfs = [obj for obj in prof.obj_list if obj.dimensionless]
+
+        bandpass = base["bandpass"]
+        self.fix_seds(gal, bandpass)
+        ops = (
+            galsim.config.BuildPhotonOps(config, "photon_ops", base, logger) if "photon_ops" in config else []
+        )
+        gal = gal.withFlux(self.realized_flux, bandpass)
+        max_n = galsim.config.ParseValue(config, "maxN", base, int)[0] if "maxN" in config else 1000000
         if max_n <= 0:
-            raise galsim.GalSimConfigError('maxN must be positive')
-        prof.drawImage(bandpass=base['bandpass'], image=image, method='phot', offset=offset,
-                      rng=self.rng, n_photons=self.realized_flux, poisson_flux=False,
-                      photon_ops=ops, maxN=max_n, add_to_image=False)
+            raise galsim.GalSimConfigError("maxN must be positive")
+        gal.drawImage(
+            bandpass=bandpass,
+            image=image,
+            method="phot",
+            offset=offset,
+            rng=self.rng,
+            n_photons=self.realized_flux,
+            poisson_flux=False,
+            photon_ops=psfs + ops,
+            maxN=max_n,
+            add_to_image=False,
+        )
         return image
-
-
 
 
 # Register this as a valid type

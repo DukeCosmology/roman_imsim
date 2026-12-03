@@ -190,10 +190,11 @@ class RomanSCAImageBuilder(RomanSCAImageBuilderBase):
             base["index_key"] = "image_num"
 
             for k in range(nobj_batch):
-                # This is our signal that the object was skipped.
-                if stamps[k] is None:
+                stamp = stamps[k]
+                # The GalSim photon-stamp fork returns an empty PhotonArray for skipped objects.
+                if stamp is None or (isinstance(stamp, galsim.PhotonArray) and stamp.size() == 0):
                     continue
-                bounds = stamps[k].bounds & full_image.bounds
+                bounds = stamp.bounds & full_image.bounds
                 if not bounds.isDefined():  # pragma: no cover
                     # These noramlly show up as stamp==None, but technically it is possible
                     # to get a stamp that is off the main image, so check for that here to
@@ -205,11 +206,11 @@ class RomanSCAImageBuilder(RomanSCAImageBuilderBase):
                     "image %d: stamp %d bounds = %s",
                     image_num,
                     k + start_obj_num,
-                    str(stamps[k].bounds),
+                    str(stamp.bounds),
                 )
                 logger.debug("image %d: Overlap = %s", image_num, str(bounds))
                 # imprint the stemp of each object in this loop
-                full_image[bounds] += stamps[k][bounds]
+                full_image[bounds] += stamp[bounds]
             stamps = None
 
         # # Bring the image so far up to a flat noise variance
@@ -232,7 +233,8 @@ class RomanSCAImageBuilderCMOS(RomanSCAImageBuilderBase):
             base,
             image_num,
             obj_num,
-            ignore + ["pedestal", "pedestal_extra_noise", "saturation", "reference_read"],
+            ignore
+            + ["pedestal", "pedestal_extra_noise", "saturation", "reference_read", "cache_diffsky_sources"],
             logger,
         )
 
@@ -246,11 +248,8 @@ class RomanSCAImageBuilderCMOS(RomanSCAImageBuilderBase):
         frame_time = self.exptime / pattern[-1][-1]
         charge = self._makeImage(base)
         self._setupPositions(config, base)
-        # Exposure-local state: preserve each object's RNG across intervals but
-        # never reuse charge, samplers, or a previous exposure's resultants.
+        # A ramp's cached sources and RNG streams are local to this exposure.
         base.pop("_cmos_ramp", None)
-        base["_cmos_object_rngs"] = {}
-        base["_cmos_dt"] = frame_time
         rng = galsim.config.GetRNG(config, base, logger, "CMOS readout")
         readout = CMOSReadout(config, base, charge, rng, logger)
         want_reference = (
@@ -261,27 +260,41 @@ class RomanSCAImageBuilderCMOS(RomanSCAImageBuilderBase):
         reference = readout.read(charge) if want_reference else None
         group_for_read = {read: i for i, group in enumerate(pattern) for read in group}
         resultants = np.zeros((len(pattern),) + charge.array.shape, dtype="f8")
-        for frame in range(1, pattern[-1][-1] + 1):
-            for batch, nbatch, start, end in self._iterObjectBatches():
-                base["_roman_imsim_sed_batch"] = (start, end)
-                try:
-                    stamps, _ = galsim.config.BuildStamps(
-                        end - start, base, logger=logger, obj_num=obj_num + start, do_noise=False
-                    )
-                finally:
-                    base.pop("_roman_imsim_sed_batch", None)
-                base["index_key"] = "image_num"
-                for stamp in stamps:
-                    if stamp is None:
-                        continue
-                    bounds = stamp.bounds & charge.bounds
-                    if bounds.isDefined():
-                        charge[bounds] += stamp[bounds]
-            readout.accumulate_background(charge, frame_time)
-            charge.quantize()  # remove floating roundoff from unit-electron photon weights
-            if frame in group_for_read:
-                i = group_for_read[frame]
-                resultants[i] += readout.read(charge) / len(pattern[i])
+        cache_sources = (
+            galsim.config.ParseValue(config, "cache_diffsky_sources", base, bool)[0]
+            if "cache_diffsky_sources" in config
+            else True
+        )
+        if cache_sources:
+            base["_cmos_diffsky_sources"] = {}
+        base["_cmos_object_rngs"] = {}
+        base["_cmos_dt"] = frame_time
+        try:
+            for frame in range(1, pattern[-1][-1] + 1):
+                for batch, nbatch, start, end in self._iterObjectBatches():
+                    base["_roman_imsim_sed_batch"] = (start, end)
+                    try:
+                        stamps, _ = galsim.config.BuildStamps(
+                            end - start, base, logger=logger, obj_num=obj_num + start, do_noise=False
+                        )
+                    finally:
+                        base.pop("_roman_imsim_sed_batch", None)
+                    base["index_key"] = "image_num"
+                    for stamp in stamps:
+                        if stamp is None or (isinstance(stamp, galsim.PhotonArray) and stamp.size() == 0):
+                            continue
+                        bounds = stamp.bounds & charge.bounds
+                        if bounds.isDefined():
+                            charge[bounds] += stamp[bounds]
+                readout.accumulate_background(charge, frame_time)
+                charge.quantize()  # remove floating roundoff from unit-electron photon weights
+                if frame in group_for_read:
+                    i = group_for_read[frame]
+                    resultants[i] += readout.read(charge) / len(pattern[i])
+        finally:
+            base.pop("_cmos_diffsky_sources", None)
+            base.pop("_cmos_dt", None)
+            base.pop("_cmos_object_rngs", None)
         if reference is not None:
             all_reads = np.concatenate([reference[None], resultants])
             cube, all_dq = readout.digitize(all_reads, [[0]] + pattern, frame_time)
@@ -289,8 +302,6 @@ class RomanSCAImageBuilderCMOS(RomanSCAImageBuilderBase):
         else:
             cube, dq = readout.digitize(resultants, pattern, frame_time)
         base["_cmos_ramp"] = CMOSRamp(cube, dq, pattern, frame_time, readout.gain, reference)
-        base.pop("_cmos_dt", None)
-        base.pop("_cmos_object_rngs", None)
         return charge, None
 
     def addNoise(self, image, config, base, image_num, obj_num, current_var, logger):

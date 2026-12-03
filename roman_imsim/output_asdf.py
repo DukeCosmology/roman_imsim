@@ -1,12 +1,8 @@
-from pathlib import Path
-from copy import deepcopy
 from collections.abc import Mapping as MappingABC
+from copy import deepcopy
+from pathlib import Path
 
 import asdf
-from astropy.time import Time
-from romanisim import l1
-from romanisim import models
-
 import astropy.coordinates
 import astropy.units as u
 import galsim
@@ -20,9 +16,11 @@ from astropy.modeling.models import (
     RotateNative2Celestial,
     Shift,
 )
+from astropy.time import Time
 from galsim.config.output import OutputBuilder, RegisterOutputType
 from gwcs import coordinate_frames as cf
 from roman_datamodels.datamodels import ImageModel
+from romanisim import l1, models
 
 __all__ = ["RomanASDFBuilder"]
 
@@ -62,12 +60,13 @@ class RomanASDFBuilder(OutputBuilder):
         ignore += ["file_name", "dir", "nfiles"]
         params = galsim.config.GetAllParams(config, base, opt=opt, ignore=ignore)[0]
         self.include_raw_header = params.get("include_raw_header", False)
-        is_cmos = base['image'].get('type') == 'roman_sca_cmos'
-        self.level = params.get('level', 1 if is_cmos else 2)
-        self.data_encoding_offset = params.get('data_encoding_offset', None)
+        is_cmos = base["image"].get("type") == "roman_sca_cmos"
+        self.level = params.get("level", 1 if is_cmos else 2)
+        self.data_encoding_offset = params.get("data_encoding_offset", None)
         if self.level not in (1, 2) or (self.level == 1) != is_cmos:
-            raise galsim.GalSimConfigError('RomanASDF level 1 requires roman_sca_cmos; level 2 requires a 2-D image builder')
-        base.pop('_cmos_ramp', None)
+            raise galsim.GalSimConfigError(
+                "RomanASDF level 1 requires roman_sca_cmos; level 2 requires a 2-D image builder"
+            )
 
         image = galsim.config.BuildImage(base, image_num, obj_num, logger=logger)
         return [image]
@@ -90,76 +89,97 @@ class RomanASDFBuilder(OutputBuilder):
                 "Roman_datamodels only allows asdf and parquet."
             )
 
-        if getattr(self, 'level', 2) == 1:
+        if getattr(self, "level", 2) == 1:
             self._writeL1(base, data[0], file_name, logger)
         else:
             self._writeASDF(config, base, data[0], file_name, logger)
 
     def _writeL1(self, base, image, file_name, logger):
         """Package already sampled CMOS resultants, without re-apportioning counts."""
-        ramp = base.get('_cmos_ramp')
+        ramp = base.get("_cmos_ramp")
         if ramp is None:
-            raise galsim.GalSimConfigError('CMOS builder did not produce an L1 ramp')
+            raise galsim.GalSimConfigError("CMOS builder did not produce an L1 ramp")
         expected = (models.parameters.n_pix, models.parameters.n_pix)
         if ramp.resultants.shape[1:] != expected:
-            raise galsim.GalSimConfigError(f'L1 output requires science shape {expected}, got {ramp.resultants.shape[1:]}')
+            raise galsim.GalSimConfigError(
+                f"L1 output requires science shape {expected}, got {ramp.resultants.shape[1:]}"
+            )
         metadata = deepcopy(models.parameters.default_parameters_dictionary)
-        start = Time(image.header['MJD-OBS'], format='mjd')
-        exposure = metadata.setdefault('exposure', {})
-        exposure.update(start_time=start, mid_time=start + ramp.exposure_time / 2 * u.s,
-                        end_time=start + ramp.exposure_time * u.s,
-                        exposure_time=ramp.exposure_time, frame_time=ramp.frame_time,
-                        effective_exposure_time=float(np.mean(ramp.read_pattern[-1])) * ramp.frame_time,
-                        nresultants=len(ramp.read_pattern) + int(ramp.reference_read is not None),
-                        read_pattern=ramp.read_pattern, type='WFI_IMAGE')
-        instrument = metadata.setdefault('instrument', {})
-        instrument.update(name='WFI', detector=f"WFI{image.header['SCA']:02d}",
-                          optical_element='F' + image.header['FILTER'][1:])
-        obseq = base.get('input', {}).get('obseq_data', {})
-        if isinstance(obseq, dict) and 'visit' in obseq:
-            metadata.setdefault('observation', {})['visit'] = galsim.config.ParseValue(obseq, 'visit', base, int)[0]
+        start = Time(image.header["MJD-OBS"], format="mjd")
+        exposure = metadata.setdefault("exposure", {})
+        exposure.update(
+            start_time=start,
+            mid_time=start + ramp.exposure_time / 2 * u.s,
+            end_time=start + ramp.exposure_time * u.s,
+            exposure_time=ramp.exposure_time,
+            frame_time=ramp.frame_time,
+            effective_exposure_time=float(np.mean(ramp.read_pattern[-1])) * ramp.frame_time,
+            nresultants=len(ramp.read_pattern) + int(ramp.reference_read is not None),
+            read_pattern=ramp.read_pattern,
+            type="WFI_IMAGE",
+        )
+        instrument = metadata.setdefault("instrument", {})
+        instrument.update(
+            name="WFI",
+            detector=f"WFI{image.header['SCA']:02d}",
+            optical_element="F" + image.header["FILTER"][1:],
+        )
+        obseq = base.get("input", {}).get("obseq_data", {})
+        if isinstance(obseq, dict) and "visit" in obseq:
+            metadata.setdefault("observation", {})["visit"] = galsim.config.ParseValue(
+                obseq, "visit", base, int
+            )[0]
         if image.wcs.isCelestial():
             center = image.wcs.toWorld(image.true_center)
-            metadata.setdefault('pointing', {}).update(target_ra=center.ra.deg, target_dec=center.dec.deg)
+            metadata.setdefault("pointing", {}).update(target_ra=center.ra.deg, target_dec=center.dec.deg)
         # A custom pattern must not inherit an unrelated MA table identity.
-        loader = galsim.config.GetInputObj('resultant_data', base['image'], base, 'RomanASDF')
-        ma_table = loader.get('ma_table_number', 0)
-        exposure['ma_table_number'] = ma_table
-        exposure['ma_table_id'] = f'SCI{ma_table:04d}'
-        raw, extras = l1.make_asdf(ramp.resultants, dq=ramp.dq,
-                                  reference_read=ramp.reference_read,
-                                  data_encoding_offset=self.data_encoding_offset)
+        loader = galsim.config.GetInputObj("resultant_data", base["image"], base, "RomanASDF")
+        ma_table = loader.get("ma_table_number", 0)
+        exposure["ma_table_number"] = ma_table
+        exposure["ma_table_id"] = f"SCI{ma_table:04d}"
+        raw, extras = l1.make_asdf(
+            ramp.resultants,
+            dq=ramp.dq,
+            reference_read=ramp.reference_read,
+            data_encoding_offset=self.data_encoding_offset,
+        )
+
         # make_asdf's shallow metadata update can replace required fields in
         # newer Roman schemas.  Merge into the schema-complete template instead.
         def merge(target, source):
             for key, value in source.items():
-                if isinstance(value, MappingABC) and key in target and hasattr(target[key], 'items'):
+                if isinstance(value, MappingABC) and key in target and hasattr(target[key], "items"):
                     merge(target[key], value)
                 else:
                     target[key] = value
+
         merge(raw.meta, metadata)
         raw.meta.filename = Path(file_name).name
-        extras.update(read_pattern=ramp.read_pattern, frame_time=ramp.frame_time,
-                      gain=np.asarray(ramp.gain), source='roman_imsim CMOS photon sampling',
-                      roman_imsim_version=image.header.get('VERSION', 'unknown'))
+        extras.update(
+            read_pattern=ramp.read_pattern,
+            frame_time=ramp.frame_time,
+            gain=np.asarray(ramp.gain),
+            source="roman_imsim CMOS photon sampling",
+            roman_imsim_version=image.header.get("VERSION", "unknown"),
+        )
         if image.wcs.isCelestial():
             header = galsim.FitsHeader()
             image.wcs.writeToFitsHeader(header, image.bounds)
             border = models.parameters.nborder
-            header['NAXIS1'] = image.array.shape[1] + 2 * border
-            header['NAXIS2'] = image.array.shape[0] + 2 * border
+            header["NAXIS1"] = image.array.shape[1] + 2 * border
+            header["NAXIS2"] = image.array.shape[0] + 2 * border
             # The GWCS in the simulation extras uses zero-based raw detector
             # coordinates, including the reference-pixel border.
-            header['CRPIX1'] += border - image.xmin
-            header['CRPIX2'] += border - image.ymin
+            header["CRPIX1"] += border - image.xmin
+            header["CRPIX2"] += border - image.ymin
             # Preserve the WCS as simulation information; an L1 raw model is
             # not a calibrated image with an assigned sky solution.
-            extras['wcs'] = self.wcs_from_fits_header(header.header)
+            extras["wcs"] = self.wcs_from_fits_header(header.header)
         if self.include_raw_header:
-            extras['raw_header'] = dict(image.header)
-        with asdf.AsdfFile({'roman': raw, 'romanisim': extras}) as af:
+            extras["raw_header"] = dict(image.header)
+        with asdf.AsdfFile({"roman": raw, "romanisim": extras}) as af:
             af.write_to(file_name)
-        logger.info('Saved CMOS L1 ASDF %s', file_name)
+        logger.info("Saved CMOS L1 ASDF %s", file_name)
 
     @staticmethod
     def wcs_from_fits_header(header):

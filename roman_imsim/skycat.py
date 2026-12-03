@@ -176,9 +176,9 @@ class SkyCatalogInterface:
             raise IndexError(
                 f"Invalid SkyCatalog SED prefetch range [{start}, {stop}) " f"for {len(self.objects)} objects"
             )
-        elif stop >= len(self.objects):
+        elif stop > len(self.objects):
             self.logger.warning(
-                f"SkyCatalog SED prefetch range [{start}, {stop}) exceeds the"
+                f"SkyCatalog SED prefetch range [{start}, {stop}) exceeds the "
                 f"number of objects in the catalog: {len(self.objects)}."
             )
 
@@ -215,7 +215,18 @@ class SkyCatalogInterface:
         ra, dec = skycat_obj.ra, skycat_obj.dec
         return galsim.CelestialCoord(ra * galsim.degrees, dec * galsim.degrees)
 
-    def getObj(self, index, gsparams=None, rng=None, exptime=30):
+    def _prepare_source(self, skycat_obj, gsparams):
+        """Build the static spatial components, flux, and observer SEDs."""
+        gsobjs = skycat_obj.get_gsobject_components(gsparams)
+        flux = (
+            skycat_obj.get_roman_flux(self.bandpass.name, mjd=self.mjd)
+            * self.exptime
+            * models.parameters.collecting_area
+        )
+        seds = skycat_obj.get_observer_sed_components(mjd=self.mjd) if flux >= 40 else {}
+        return gsobjs, flux, seds
+
+    def getObj(self, index, gsparams=None, rng=None, exptime=30, prepared=None):
         """
         Return the galsim object for the skyCatalog object
         corresponding to the specified index.  If the skyCatalog
@@ -234,16 +245,10 @@ class SkyCatalogInterface:
         if not self.objects:
             raise RuntimeError("Trying to get an object from an empty sky catalog")
 
-        faint = False
         skycat_obj = self.objects[index]
-        gsobjs = skycat_obj.get_gsobject_components(gsparams)
-
-        # Compute the flux or get the cached value.
-        flux = (
-            skycat_obj.get_roman_flux(self.bandpass.name, mjd=self.mjd)
-            * self.exptime
-            * models.parameters.collecting_area
-        )
+        if prepared is None:
+            prepared = self._prepare_source(skycat_obj, gsparams)
+        gsobjs, flux, seds = prepared
         if np.isnan(flux):
             return None
 
@@ -256,20 +261,15 @@ class SkyCatalogInterface:
         #         scale = np.sqrt(a/b)
         #         gsobjs[component] = gsobj.dilate(scale)
 
-        # Set up simple SED if too faint
-        if flux < 40:
-            faint = True
-        if not faint:
-            seds = skycat_obj.get_observer_sed_components(mjd=self.mjd)
-
+        # Build fresh chromatic wrappers because the stamp renderer may retabulate their SEDs.
+        faint = flux < 40
         gs_obj_list = []
-        for component in gsobjs:
+        for component, gsobj in gsobjs.items():
             if faint:
-                gsobjs[component] = gsobjs[component].evaluateAtWavelength(self.bandpass)
-                gs_obj_list.append(gsobjs[component] * self._trivial_sed)
+                gs_obj_list.append(gsobj.evaluateAtWavelength(self.bandpass) * self._trivial_sed)
             else:
                 if component in seds:
-                    gs_obj_list.append(gsobjs[component] * seds[component])
+                    gs_obj_list.append(gsobj * seds[component])
 
         if not gs_obj_list:
             return None
@@ -340,14 +340,6 @@ def SkyCatObj(config, base, ignore, gsparams, logger):
     """
     skycat = galsim.config.GetInputObj("sky_catalog", config, base, "SkyCatObj")
 
-    # RomanSCAImageBuilder exposes the exact range that BuildStamps is about
-    # to render. Prefetching here happens before the first object's SED lookup
-    # and only once for the range.
-    sed_batch = base.get("_roman_imsim_sed_batch")
-    if sed_batch is not None:
-        start, stop = sed_batch
-        skycat.prefetch_seds(start=start, stop=stop)
-
     # Ensure that this sky catalog matches the CCD being simulated by
     # comparing center locations on the sky.
     world_center = base["world_center"]
@@ -377,11 +369,27 @@ def SkyCatObj(config, base, ignore, gsparams, logger):
     opt = {"num": int}
     kwargs, safe = galsim.config.GetAllParams(config, base, req=req, opt=opt)
     index = kwargs["index"]
+    source = skycat.objects[index]
+
+    # Cache the prepared source rather than the final GalSim object. The latter
+    # is rebuilt for each stamp and may be modified by the renderer.
+    cache = base.get("_cmos_diffsky_sources")
+    reuse_source = cache is not None and source.object_type in _RUNTIME_DIFFSKY_OBJECT_TYPES
+    prepared = None
+    if reuse_source:
+        cache_key = (index, tuple(sorted((gsparams or {}).items())))
+        prepared = cache.get(cache_key)
+    if prepared is None and (cache is None or reuse_source):
+        sed_batch = base.get("_roman_imsim_sed_batch")
+        if sed_batch is not None:
+            skycat.prefetch_seds(*sed_batch)
+        if reuse_source:
+            prepared = skycat._prepare_source(source, gsparams)
+            cache[cache_key] = prepared
 
     rng = galsim.config.GetRNG(config, base, logger, "SkyCatObj")
-
-    obj = skycat.getObj(index, gsparams=gsparams, rng=rng)
-    base["object_id"] = skycat.objects[index].id
+    obj = skycat.getObj(index, gsparams=gsparams, rng=rng, prepared=prepared)
+    base["object_id"] = source.id
 
     return obj, safe
 
