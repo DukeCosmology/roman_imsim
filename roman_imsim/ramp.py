@@ -4,13 +4,13 @@ Source electrons are supplied by the CMOS builders, not apportioned from a
 completed exposure.  Physical charge persists between reads; electronics are
 applied to copies, and digitization follows resultant averaging.
 """
+
 from dataclasses import dataclass
 
 import galsim
 import numpy as np
 from astropy.time import Time
-from romanisim import l1
-from romanisim import models
+from romanisim import l1, models
 
 
 def validate_read_pattern(pattern):
@@ -37,6 +37,7 @@ def validate_read_pattern(pattern):
 @dataclass
 class CMOSRamp:
     """One exposure's absolute DN resultants and associated simulation data."""
+
     resultants: np.ndarray
     dq: np.ndarray
     read_pattern: list
@@ -55,15 +56,23 @@ class CMOSReadout:
     def __init__(self, config, base, image, rng, logger):
         noise = config.get("noise", {})
         if not isinstance(noise, dict):
-            raise galsim.GalSimConfigError('image.noise must be a dictionary')
+            raise galsim.GalSimConfigError("image.noise must be a dictionary")
         noise_type = noise.get("type", "NoNoise")
         if noise_type not in ("NoNoise", "RomanNoise"):
             raise galsim.GalSimConfigError("CMOS L1 simulation supports RomanNoise or NoNoise")
         self.enabled = noise_type == "RomanNoise"
-        opt = {"mjd": float, "stray_light": bool, "thermal_background": bool,
-               "reciprocity_failure": bool, "dark_current": dict,
-               "nonlinearity": dict, "ipc": dict, "read_noise": dict,
-               "sky_subtract": bool, "gain": dict}
+        opt = {
+            "mjd": float,
+            "stray_light": bool,
+            "thermal_background": bool,
+            "reciprocity_failure": bool,
+            "dark_current": dict,
+            "nonlinearity": dict,
+            "ipc": dict,
+            "read_noise": dict,
+            "sky_subtract": bool,
+            "gain": dict,
+        }
         params = galsim.config.GetAllParams(noise, base, opt=opt)[0] if self.enabled else {}
         if params.get("sky_subtract", False):
             raise galsim.GalSimConfigError("L1 raw resultants cannot be sky-subtracted")
@@ -73,67 +82,84 @@ class CMOSReadout:
         self.background_rate = image.copy()
         self.background_rate.setZero()
         self.dark = self.nonlinearity = self.ipc = None
-        self.read_noise = 0.
+        self.read_noise = 0.0
         self.gain = float(models.gain)
-        filter_name = galsim.config.ParseValue(config, 'filter', base, str)[0]
-        metadata = {"instrument": {"detector": f"WFI{base['SCA']:02d}",
-                                   "optical_element": 'F' + filter_name[1:]},
-                    "exposure": {"start_time": Time(galsim.config.ParseValue(config, 'mjd', base, float)[0], format='mjd')}}
+        filter_name = galsim.config.ParseValue(config, "filter", base, str)[0]
+        start_time = Time(galsim.config.ParseValue(config, "mjd", base, float)[0], format="mjd")
+        # Roman data models serialize Time using its display format for CRDS.
+        start_time.format = "isot"
+        metadata = {
+            "instrument": {"detector": f"WFI{base['SCA']:02d}", "optical_element": "F" + filter_name[1:]},
+            "exposure": {"start_time": start_time},
+        }
         if self.enabled:
             sky = models.backgrounds.getSkyLevel(
-                base['bandpass'], world_pos=base['wcs'].toWorld(image.true_center),
-                exptime=1., date=metadata['exposure']['start_time'].to_datetime())
-            if params.get('stray_light', False):
+                base["bandpass"],
+                world_pos=base["wcs"].toWorld(image.true_center),
+                exptime=1.0,
+                date=metadata["exposure"]["start_time"].to_datetime(),
+            )
+            if params.get("stray_light", False):
                 sky *= 1 + models.parameters.stray_light_fraction
-            base['wcs'].makeSkyImage(self.background_rate, sky)
-            if params.get('thermal_background', False):
-                self.background_rate += models.backgrounds.thermal_backgrounds[base['bandpass'].name]
-            for key, cls in [('dark_current', models.DarkCurrent),
-                             ('nonlinearity', models.Nonlinearity), ('ipc', models.IPC),
-                             ('read_noise', models.ReadNoise), ('gain', models.Gain)]:
+            base["wcs"].makeSkyImage(self.background_rate, sky)
+            if params.get("thermal_background", False):
+                self.background_rate += models.backgrounds.thermal_backgrounds[base["bandpass"].name]
+            for key, cls in [
+                ("dark_current", models.DarkCurrent),
+                ("nonlinearity", models.Nonlinearity),
+                ("ipc", models.IPC),
+                ("read_noise", models.ReadNoise),
+                ("gain", models.Gain),
+            ]:
                 settings = params.get(key, {})
-                if not settings.get('turn_on', False):
-                    if key == 'gain' and key in params:
-                        self.gain = 1.
+                if not settings.get("turn_on", False):
+                    if key == "gain" and key in params:
+                        self.gain = 1.0
                     continue
-                kwargs = {'usecrds': settings.get('use_crds', False), 'metadata': metadata}
-                if key in ('dark_current', 'read_noise'):
-                    kwargs['rng'] = rng
-                if key == 'nonlinearity':
-                    if kwargs['usecrds']:
-                        kwargs['getdq'] = True
+                kwargs = {"usecrds": settings.get("use_crds", False), "metadata": metadata}
+                if key in ("dark_current", "read_noise"):
+                    kwargs["rng"] = rng
+                if key == "nonlinearity":
+                    if kwargs["usecrds"]:
+                        kwargs["getdq"] = True
                     else:
                         # The default model constructor omits the zero-order
                         # coefficient; supply the documented quadratic NLfunc.
-                        kwargs['coeffs'] = np.array([0., 1., models.nonlinearity.nonlinearity_beta])
+                        kwargs["coeffs"] = np.array([0.0, 1.0, models.nonlinearity.nonlinearity_beta])
                 model = cls(**kwargs)
-                if key == 'dark_current':
+                if key == "dark_current":
                     self.dark = model
-                elif key == 'nonlinearity':
+                elif key == "nonlinearity":
                     self.nonlinearity = model
-                elif key == 'ipc':
+                elif key == "ipc":
                     self.ipc = model
-                elif key == 'gain':
+                elif key == "gain":
                     self.gain = model.gain
                 else:
                     # Use the same read-noise values and DN convention as
                     # romanisim.image.gather_reference_data and l1.make_l1.
                     self.read_noise = model.read_noise
+
         def value(name, default):
             return galsim.config.ParseValue(config, name, base, float)[0] if name in config else default
 
-        self.pedestal = value('pedestal', models.parameters.pedestal)
+        self.pedestal = value("pedestal", models.parameters.pedestal)
         self.pedestal_image = image * 0 + self.pedestal
-        pedestal_sigma = value('pedestal_extra_noise',
-                               models.parameters.pedestal_extra_noise if self.enabled else 0.)
+        pedestal_sigma = value(
+            "pedestal_extra_noise", models.parameters.pedestal_extra_noise if self.enabled else 0.0
+        )
         if pedestal_sigma < 0:
-            raise ValueError('Pedestal noise must be nonnegative')
+            raise ValueError("Pedestal noise must be nonnegative")
         if pedestal_sigma:
             self.pedestal_image.addNoise(galsim.GaussianNoise(rng, sigma=pedestal_sigma))
-        self.saturation = value('saturation', models.parameters.reference_data['saturation'])
-        if (not np.all(np.isfinite(self.gain)) or np.any(np.asarray(self.gain) <= 0)
-                or not np.isfinite(self.saturation) or self.saturation <= 0):
-            raise ValueError('Gain and saturation must be positive')
+        self.saturation = value("saturation", models.parameters.reference_data["saturation"])
+        if (
+            not np.all(np.isfinite(self.gain))
+            or np.any(np.asarray(self.gain) <= 0)
+            or not np.isfinite(self.saturation)
+            or self.saturation <= 0
+        ):
+            raise ValueError("Gain and saturation must be positive")
 
     def accumulate_background(self, charge, duration):
         increment = self.background_rate * duration
@@ -151,7 +177,7 @@ class CMOSReadout:
 
     def digitize(self, resultants, pattern, frame_time):
         """Match Romanisim's IPC, gain, read-noise, rounding, and saturation order."""
-        cube = np.asarray(resultants, dtype='f4')
+        cube = np.asarray(resultants, dtype="f4")
         if self.ipc is not None:
             for plane in cube:
                 self.ipc.apply(img=plane)
@@ -159,9 +185,9 @@ class CMOSReadout:
         times = [np.asarray(group) * frame_time for group in pattern]
         l1.add_read_noise_to_resultants(cube, times, read_noise=self.read_noise, rng=self.rng)
         cube = np.round(cube)
-        dq = np.zeros(cube.shape, dtype='uint32')
-        if self.nonlinearity is not None and getattr(self.nonlinearity, 'dq', None) is not None:
+        dq = np.zeros(cube.shape, dtype="uint32")
+        if self.nonlinearity is not None and getattr(self.nonlinearity, "dq", None) is not None:
             dq |= self.nonlinearity.dq
-        dq[cube >= self.saturation] |= models.parameters.dqbits['saturated']
+        dq[cube >= self.saturation] |= models.parameters.dqbits["saturated"]
         cube = np.clip(cube, 0, self.saturation * 1.1)
         return cube, dq
